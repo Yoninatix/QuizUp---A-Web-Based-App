@@ -71,48 +71,49 @@ ragRouter.post('/fill-choices', async (req: Request, res: Response) => {
     `One of the options MUST be the correct answer: "${correct_answer}".\n` +
     `The other 3 options should be plausible but incorrect distractors.\n` +
     `Keep each option concise (under 10 words).\n` +
+    `IMPORTANT: Write ALL options in ENGLISH only. Do not use Spanish or any other language.\n` +
     `Output ONLY a JSON array — no markdown, no explanation.\n\n` +
     `Question: "${question_text}"\n` +
     `Correct answer: "${correct_answer}"\n\n` +
     `Example format:\n` +
     `[{"key":"A","text":"First option"},{"key":"B","text":"Second option"},{"key":"C","text":"Third option"},{"key":"D","text":"Fourth option"}]`;
 
-  try {
-    const raw = await generate({ prompt, temperature: 0.5, maxTokens: 300 });
+  for (let attempt = 0; attempt < 3; attempt++) {
+    try {
+      const raw = await generate({ prompt, temperature: 0.4 + attempt * 0.15, maxTokens: 300 });
 
-    // Extract JSON from response
-    let parsed: any = null;
-    const text = raw.replace(/```json|```/g, '').trim();
-    try { parsed = JSON.parse(text); } catch { /* fall through */ }
-    if (!parsed) {
-      const m = text.match(/\[[\s\S]*\]/);
-      if (m) try { parsed = JSON.parse(m[0]); } catch { /* fall through */ }
+      let parsed: any = null;
+      const text = raw.replace(/```json|```/g, '').trim();
+      try { parsed = JSON.parse(text); } catch { /* fall through */ }
+      if (!parsed) {
+        const m = text.match(/\[[\s\S]*\]/);
+        if (m) try { parsed = JSON.parse(m[0]); } catch { /* fall through */ }
+      }
+
+      if (!Array.isArray(parsed) || parsed.length === 0) continue;
+
+      const choices = parsed
+        .map((c: any, i: number) => ({
+          key: String.fromCharCode(65 + i),
+          text: String(c.text ?? c.value ?? c.answer ?? '').trim(),
+        }))
+        .filter((c: any) => c.text.length > 0)
+        .slice(0, 4);
+
+      if (choices.length === 4 && new Set(choices.map((c: any) => c.text.toLowerCase())).size === 4) {
+        let correctIndex = choices.findIndex(
+          (choice: any) => choice.text.toLowerCase() === correct_answer.trim().toLowerCase(),
+        );
+        if (correctIndex === -1) {
+          correctIndex = 3;
+          choices[correctIndex] = { key: 'D', text: correct_answer.trim() };
+        }
+        return res.json({ choices, correct_key: choices[correctIndex].key });
+      }
+    } catch (err: any) {
+      console.error(`fill-choices attempt ${attempt + 1} error:`, err?.message ?? err);
     }
-
-    if (!Array.isArray(parsed) || parsed.length === 0) {
-      return res.status(422).json({ error: 'LLM did not return valid choices' });
-    }
-
-    const choices = parsed
-      .map((c: any, i: number) => ({
-        key: String(c.key ?? String.fromCharCode(65 + i)).toUpperCase(),
-        text: String(c.text ?? c.value ?? c.answer ?? '').trim(),
-      }))
-      .filter((c: any) => c.text.length > 0)
-      .slice(0, 4);
-
-    if (choices.length < 2) {
-      return res.status(422).json({ error: 'Not enough choices generated' });
-    }
-
-    // Ensure exactly 4 slots
-    while (choices.length < 4) {
-      choices.push({ key: String.fromCharCode(65 + choices.length), text: '' });
-    }
-
-    return res.json({ choices });
-  } catch (err: any) {
-    console.error('fill-choices error:', err);
-    return res.status(500).json({ error: err?.message ?? 'Generation failed' });
   }
+
+  return res.status(422).json({ error: 'Could not generate 4 valid choices after 3 attempts' });
 });

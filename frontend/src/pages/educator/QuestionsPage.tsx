@@ -124,11 +124,17 @@ function ChoicesView({ q }: { q: Question }) {
       <div className="mt-2 space-y-1">
         {items.map(c => (
           <div key={c.key} className={`flex items-start gap-2 text-xs rounded px-2 py-1 ${
-            correct_answer === c.key ? 'bg-primary-50 border border-primary-200 text-primary-800' : 'bg-slate-50 text-slate-600'
+            correct_answer === c.key
+              ? 'bg-emerald-50 border border-emerald-300 text-emerald-900 font-semibold'
+              : 'bg-slate-50 border border-transparent text-slate-600'
           }`}>
             <span className="font-bold w-4 flex-shrink-0">{c.key}.</span>
             <span className="flex-1">{c.text}</span>
-            {correct_answer === c.key && <span className="text-primary-600 font-semibold flex-shrink-0">✓</span>}
+            {correct_answer === c.key && (
+              <span className="text-emerald-700 font-semibold flex-shrink-0 flex items-center gap-1">
+                <CheckCircle className="w-3.5 h-3.5" /> Correct
+              </span>
+            )}
           </div>
         ))}
       </div>
@@ -140,10 +146,10 @@ function ChoicesView({ q }: { q: Question }) {
         {['True', 'False'].map(opt => (
           <span key={opt} className={`text-xs rounded-lg px-3 py-1 font-medium border ${
             correct_answer === opt
-              ? 'bg-primary-50 border-primary-200 text-primary-800'
+              ? 'bg-emerald-50 border-emerald-300 text-emerald-800 font-semibold'
               : 'bg-slate-50 border-slate-200 text-slate-400'
           }`}>
-            {correct_answer === opt && '✓ '}{opt}
+            {correct_answer === opt && <CheckCircle className="w-3.5 h-3.5 inline mr-1" />}{opt}
           </span>
         ))}
       </div>
@@ -447,11 +453,10 @@ export default function QuestionsPage() {
   };
 
   const hasValidChoices = (q: Question): boolean => {
-    const c = q.choices;
-    if (!c) return false;
-    if (Array.isArray(c)) return (c as any[]).some(item => item && (item.text ?? item.Text ?? item.value ?? '').length > 0);
-    if (typeof c === 'object') return Object.values(c as object).some(v => String(v ?? '').length > 0);
-    return false;
+    const choices = buildMCQChoices(q.choices);
+    return choices.length === 4 &&
+      choices.every(choice => choice.text.trim().length > 0) &&
+      /^[A-D]$/i.test(q.correct_answer);
   };
 
   // ── Queries ──
@@ -478,11 +483,11 @@ export default function QuestionsPage() {
     missing.forEach(q => autoFillAttempted.current.add(q.id));
 
     (async () => {
-      for (let i = 0; i < missing.length; i++) {
-        setAutoFillStatus(`Filling MCQ choices ${i + 1} / ${missing.length}…`);
-        try { await api.post(`/questions/${missing[i].id}/fill-choices`, undefined, { timeout: 120_000 }); } catch { /* best-effort */ }
-        qc.invalidateQueries({ queryKey: ['questions', subjectId] });
-      }
+      setAutoFillStatus(`Repairing choices for ${missing.length} MCQ${missing.length === 1 ? '' : 's'}…`);
+      await Promise.all(missing.map(q =>
+        api.post(`/questions/${q.id}/fill-choices`, undefined, { timeout: 120_000 }).catch(() => null),
+      ));
+      qc.invalidateQueries({ queryKey: ['questions', subjectId] });
       setAutoFillStatus(null);
     })();
   }, [savedQuestions.length]); // eslint-disable-line react-hooks/exhaustive-deps
@@ -508,15 +513,6 @@ export default function QuestionsPage() {
         })),
       });
 
-      // Step 2: fetch newly saved questions and fill A/B/C/D for every MCQ
-      const res = await api.get(`/questions?subject_id=${subjectId}`);
-      const all: Question[] = res.data;
-      const needFill = all.filter(q => q.question_type === 'multiple_choice' && !hasValidChoices(q));
-
-      for (let i = 0; i < needFill.length; i++) {
-        setAutoFillStatus(`Generating MCQ choices ${i + 1} / ${needFill.length}…`);
-        try { await api.post(`/questions/${needFill[i].id}/fill-choices`, undefined, { timeout: 120_000 }); } catch { /* skip individual failures */ }
-      }
     },
     onSuccess: () => {
       qc.invalidateQueries({ queryKey: ['questions', subjectId] });
@@ -956,28 +952,7 @@ export default function QuestionsPage() {
                       </button>
                     </div>
                     <p className="text-sm font-medium text-slate-800 leading-relaxed mb-1.5">{q.question_text}</p>
-                    {q.question_type === 'multiple_choice' && Array.isArray(q.choices) && (q.choices as any[]).some((c: any) => (c?.text ?? '').trim().length > 0) ? (
-                      <div className="mt-1.5 space-y-1">
-                        {(q.choices as any[]).filter((c: any) => (c?.text ?? '').trim().length > 0).map((c: any, idx: number) => {
-                          const key = String(c.key ?? String.fromCharCode(65 + idx)).toUpperCase();
-                          const text = String(c.text ?? '').trim();
-                          const isCorrect =
-                            String(q.correct_answer ?? '').toUpperCase() === key ||
-                            String(q.correct_answer ?? '').toLowerCase().trim() === text.toLowerCase();
-                          return (
-                            <div key={key} className={`flex items-start gap-2 text-xs rounded px-2 py-1 ${
-                              isCorrect ? 'bg-primary-50 border border-primary-200 text-primary-800' : 'bg-slate-50 text-slate-600'
-                            }`}>
-                              <span className="font-bold w-4 flex-shrink-0">{key}.</span>
-                              <span className="flex-1">{text}</span>
-                              {isCorrect && <span className="text-primary-600 font-semibold flex-shrink-0">✓</span>}
-                            </div>
-                          );
-                        })}
-                      </div>
-                    ) : (
-                      <p className="text-xs text-slate-400 mt-1">Answer: <span className="text-slate-600 font-semibold">{q.correct_answer}</span></p>
-                    )}
+                    <ChoicesView q={q as Question} />
                   </div>
                 ))}
               </div>

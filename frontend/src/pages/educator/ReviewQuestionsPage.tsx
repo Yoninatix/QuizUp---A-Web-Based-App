@@ -142,30 +142,46 @@ function AnswerEditor({
     const choices = (draft.choices ?? []) as MCQChoice[];
     return (
       <div className="space-y-1.5">
-        <label className="text-xs text-slate-500 font-medium block">Choices — click a letter to mark it correct</label>
-        {choices.map((c, i) => (
-          <div key={c.key} className="flex items-center gap-2">
-            <button
-              type="button"
-              onClick={() => setDraft(d => ({ ...d, correct_answer: c.key }))}
-              className={`w-7 h-7 rounded-full text-xs font-bold flex-shrink-0 border-2 transition-colors ${
-                draft.correct_answer === c.key
-                  ? 'bg-emerald-500 border-emerald-500 text-white'
-                  : 'border-slate-300 text-slate-500 hover:border-emerald-400'
-              }`}
-            >
-              {c.key}
-            </button>
-            <input
-              className="flex-1 text-sm border border-slate-200 rounded-lg px-3 py-1.5 focus:ring-2 focus:ring-primary-300 focus:border-primary-400 outline-none"
-              value={c.text}
-              onChange={e => {
-                const updated = choices.map((ch, idx) => idx === i ? { ...ch, text: e.target.value } : ch);
-                setDraft(d => ({ ...d, choices: updated }));
-              }}
-            />
-          </div>
-        ))}
+        <label className="text-xs text-slate-500 font-medium block">
+          Choices — <span className="text-emerald-600 font-semibold">click a letter</span> to mark the correct answer
+        </label>
+        {choices.map((c, i) => {
+          const isCorrect = draft.correct_answer === c.key;
+          return (
+            <div key={c.key} className={`flex items-center gap-2 rounded-xl p-1.5 transition-colors ${
+              isCorrect ? 'bg-emerald-50 ring-1 ring-emerald-200' : 'hover:bg-slate-50'
+            }`}>
+              <button
+                type="button"
+                onClick={() => setDraft(d => ({ ...d, correct_answer: c.key }))}
+                className={`w-7 h-7 rounded-full text-xs font-bold flex-shrink-0 border-2 transition-colors ${
+                  isCorrect
+                    ? 'bg-emerald-500 border-emerald-500 text-white'
+                    : 'border-slate-300 text-slate-500 hover:border-emerald-400'
+                }`}
+              >
+                {c.key}
+              </button>
+              <input
+                className={`flex-1 text-sm rounded-lg px-3 py-1.5 outline-none focus:ring-2 border transition-colors ${
+                  isCorrect
+                    ? 'border-emerald-300 bg-emerald-50 text-emerald-800 font-medium focus:ring-emerald-300 focus:border-emerald-400'
+                    : 'border-slate-200 focus:ring-primary-300 focus:border-primary-400'
+                }`}
+                value={c.text}
+                onChange={e => {
+                  const updated = choices.map((ch, idx) => idx === i ? { ...ch, text: e.target.value } : ch);
+                  setDraft(d => ({ ...d, choices: updated }));
+                }}
+              />
+              {isCorrect && (
+                <span className="flex-shrink-0 text-xs font-semibold text-emerald-600 flex items-center gap-1">
+                  <CheckCircle className="w-4 h-4" /> Correct
+                </span>
+              )}
+            </div>
+          );
+        })}
       </div>
     );
   }

@@ -24,7 +24,56 @@ export interface GeneratedQuestion {
 }
 
 const MIN_CHUNK_SCORE = 0.35;
-const BATCH_SIZE = 3; // questions to request per LLM call
+const BATCH_SIZE = 5; // larger batches reduce expensive model round-trips
+
+type MCQChoice = { key: string; text: string };
+
+function normalizeMCQChoices(raw: unknown, correctAnswer: string): {
+  choices: MCQChoice[];
+  correctKey: string;
+} | null {
+  let items: unknown[] = [];
+  if (Array.isArray(raw)) {
+    items = raw;
+  } else if (raw && typeof raw === 'object') {
+    items = Object.entries(raw as Record<string, unknown>)
+      .sort(([a], [b]) => a.localeCompare(b))
+      .map(([key, text]) => ({ key, text }));
+  }
+
+  const choices = items
+    .map((item: any, index): MCQChoice => ({
+      key: String.fromCharCode(65 + index),
+      text: String(
+        typeof item === 'string'
+          ? item
+          : item?.text ?? item?.Text ?? item?.value ?? item?.Value ?? item?.answer ?? '',
+      ).trim(),
+    }))
+    .filter(choice => choice.text.length > 0)
+    .slice(0, 4);
+
+  if (choices.length !== 4 || new Set(choices.map(choice => choice.text.toLowerCase())).size !== 4) {
+    return null;
+  }
+
+  const answer = correctAnswer.trim();
+  if (/^[A-D]$/i.test(answer)) {
+    return { choices, correctKey: answer.toUpperCase() };
+  }
+
+  let correctIndex = choices.findIndex(
+    choice => choice.text.toLowerCase() === answer.toLowerCase(),
+  );
+  if (correctIndex === -1 && answer.length > 0) {
+    correctIndex = 3;
+    choices[correctIndex] = { key: 'D', text: answer };
+  }
+
+  return correctIndex >= 0
+    ? { choices, correctKey: choices[correctIndex].key }
+    : null;
+}
 
 function cleanChunkContent(content: string): string {
   return content
@@ -105,23 +154,18 @@ async function generateChoices(
     `Example: [{"key":"A","text":"First"},{"key":"B","text":"Second"},{"key":"C","text":"Third"},{"key":"D","text":"Fourth"}]\n\n` +
     `Question: "${questionText}"`;
 
-  try {
-    const raw = await generate({ prompt, temperature: 0.5, maxTokens: 300 });
-    // Use the same robust extractor as the main parser
-    const parsed = extractJSON(raw);
-    if (!Array.isArray(parsed) || parsed.length < 2) return null;
-    const choices = parsed
-      .map((c: any, i: number) => ({
-        key: String(c.key ?? String.fromCharCode(65 + i)).toUpperCase(),
-        text: String(c.text ?? c.value ?? '').trim(),
-      }))
-      .filter((c: any) => c.text.length > 0)
-      .slice(0, 4);
-    while (choices.length < 4) choices.push({ key: String.fromCharCode(65 + choices.length), text: '' });
-    return choices;
-  } catch {
-    return null;
+  for (let attempt = 0; attempt < 3; attempt++) {
+    try {
+      const raw = await generate({ prompt, temperature: 0.4 + attempt * 0.15, maxTokens: 300 });
+      const parsed = extractJSON(raw);
+      if (!Array.isArray(parsed)) continue;
+      const normalized = normalizeMCQChoices(parsed, correctAnswer);
+      if (normalized) return normalized.choices;
+    } catch {
+      // next attempt
+    }
   }
+  return null;
 }
 
 // ─── Per-config generator ──────────────────────────────────────────────────────
@@ -190,12 +234,16 @@ async function generateForConfig(
     );
   }
 
-  // For MCQ: ensure every question has 4 choices. Small models often skip them.
+  // For MCQ: repair missing choices concurrently, then return only complete MCQs.
   if (cfg.type === 'multiple_choice') {
-    for (const q of questions) {
-      const hasValidChoices = Array.isArray(q.choices) && q.choices.length >= 4 &&
-        (q.choices as any[]).every((c: any) => c.text && c.text.trim().length > 0);
-      if (!hasValidChoices) {
+    await Promise.all(questions.map(async q => {
+      const normalized = normalizeMCQChoices(q.choices, q.correct_answer);
+      if (normalized) {
+        q.choices = normalized.choices;
+        q.correct_answer = normalized.correctKey;
+        return;
+      }
+
         // When correct_answer is already a letter key (e.g. "B"), look up the actual
         // answer text from any partial choices so the fallback prompt is meaningful.
         let answerText = q.correct_answer;
@@ -205,18 +253,20 @@ async function generateForConfig(
           );
           if (partial?.text) answerText = partial.text;
         }
+        // Skip fallback when we only have a meaningless single-letter answer
+        if (answerText.trim().length <= 1) return;
 
         const generated = await generateChoices(q.question_text, answerText);
         if (generated) {
-          q.choices = generated;
-          // Resolve correct_answer to the key matching answerText in the new choices
-          const match = generated.find(
-            c => c.text.toLowerCase().trim() === answerText.toLowerCase().trim(),
-          );
-          if (match) q.correct_answer = match.key;
+          const repaired = normalizeMCQChoices(generated, answerText);
+          if (repaired) {
+            q.choices = repaired.choices;
+            q.correct_answer = repaired.correctKey;
+          }
         }
-      }
-    }
+    }));
+
+    return questions.filter(q => normalizeMCQChoices(q.choices, q.correct_answer) !== null);
   }
 
   return questions;
@@ -272,12 +322,12 @@ function buildPrompt(
   };
 
   return `You are an exam question generator. Your ONLY source of knowledge is the SOURCE text below. Do NOT use any facts, definitions, or details from outside this source.\n` +
-    `IMPORTANT: Write ALL questions, answers, and choices in ENGLISH only, regardless of the language of the source text.\n` +
+    `IMPORTANT: Write ALL questions, answers, and choices in ENGLISH only. Do not use Spanish or any other language.\n` +
     `\nSOURCE:\n"""\n${cleanedContent}\n"""\n` +
     `${topic ? `\nTOPIC FOCUS: ${topic}` : ''}` +
     `\nDIFFICULTY: ${difficultyNote[cfg.difficulty]}` +
     `\nTASK: Generate ${typeInstructions[cfg.type]}` +
-    `\nRULES: Every question, answer, and distractor MUST be directly supported by the SOURCE above. Do not invent, assume, or recall anything not explicitly stated in the SOURCE.` +
+    `\nRULES: Every question, answer, and distractor MUST be directly supported by the SOURCE above. Do not invent, assume, or recall anything not explicitly stated in the SOURCE. All text MUST be in ENGLISH only.` +
     `${avoidSection}` +
     `\nRespond with ONLY a JSON array containing exactly ${n} object${plural ? 's' : ''}. Example:\n${examples[cfg.type]}` +
     `\nDo NOT include any text outside the JSON array.`;
@@ -421,11 +471,12 @@ function parseQuestions(
       }
 
       // If MCQ correct_answer is full text (not a letter), resolve it to the key
-      if (cfg.type === 'multiple_choice' && Array.isArray(choices) && !/^[A-D]$/i.test(correctAnswer)) {
-        const match = (choices as { key: string; text: string }[]).find(
-          c => c.text.toLowerCase().trim() === correctAnswer.toLowerCase().trim(),
-        );
-        if (match) correctAnswer = match.key;
+      if (cfg.type === 'multiple_choice') {
+        const normalized = normalizeMCQChoices(choices, correctAnswer);
+        if (normalized) {
+          choices = normalized.choices;
+          correctAnswer = normalized.correctKey;
+        }
       }
 
       if (cfg.type === 'matching' && (!choices || (Array.isArray(choices) && choices.length === 0))) {
