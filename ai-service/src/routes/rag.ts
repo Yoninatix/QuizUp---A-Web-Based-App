@@ -37,17 +37,53 @@ ragRouter.post('/generate', async (req: Request, res: Response) => {
       configs as QuestionConfig[],
     );
 
-    if (questions.length === 0) {
-      return res.status(422).json({
-        error: 'The LLM returned no valid questions. Try a different topic, question type, or upload more learning materials.',
+    const requestedBySetting = new Map<string, QuestionConfig>();
+    for (const config of configs) {
+      const key = `${config.type}:${config.difficulty}`;
+      const existing = requestedBySetting.get(key);
+      requestedBySetting.set(key, {
+        ...config,
+        count: (existing?.count ?? 0) + config.count,
       });
     }
 
-    return res.json({ questions });
+    const generation_summary = Array.from(requestedBySetting.values()).map(config => {
+      const generated = questions.filter(
+        question =>
+          question.question_type === config.type &&
+          question.difficulty === config.difficulty,
+      ).length;
+      return {
+        type: config.type,
+        difficulty: config.difficulty,
+        requested: config.count,
+        generated,
+        missing: Math.max(0, config.count - generated),
+      };
+    });
+    const requested = generation_summary.reduce((sum, item) => sum + item.requested, 0);
+    const generated = generation_summary.reduce((sum, item) => sum + item.generated, 0);
+    const insufficient_material = generated < requested;
+
+    return res.json({
+      questions,
+      generation_summary,
+      requested,
+      generated,
+      insufficient_material,
+      message: insufficient_material
+        ? `The uploaded documents supported ${generated} of the ${requested} requested questions.`
+        : `Generated all ${requested} questions using the teacher's settings.`,
+    });
   } catch (err: any) {
     console.error('RAG generation error:', err);
     const message = err?.message ?? String(err) ?? 'Generation failed';
-    return res.status(500).json({ error: message });
+    const insufficient = /not enough relevant content/i.test(message);
+    return res.status(insufficient ? 422 : 500).json({
+      error: insufficient
+        ? 'The uploaded documents do not contain enough relevant material for the requested question settings. Upload more material, reduce the number of questions, or broaden the topic.'
+        : message,
+    });
   }
 });
 

@@ -89,6 +89,10 @@ func (h *QuestionHandler) BulkCreate(c *gin.Context) {
 
 	qs := make([]*models.GeneratedQuestion, 0, len(body.Questions))
 	for _, q := range body.Questions {
+		if q.QuestionType == string(models.QTypeMultipleChoice) && !hasCompleteMCQChoices(q.Choices, q.CorrectAnswer) {
+			continue
+		}
+
 		docID, err := uuid.Parse(q.DocumentID)
 		if err != nil {
 			c.JSON(http.StatusBadRequest, gin.H{"error": "invalid document_id"})
@@ -123,11 +127,43 @@ func (h *QuestionHandler) BulkCreate(c *gin.Context) {
 		})
 	}
 
+	if len(qs) == 0 {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "no complete questions to save; multiple-choice questions require four choices and a valid correct answer"})
+		return
+	}
+
 	if err := h.questionRepo.BulkCreate(c.Request.Context(), qs); err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 		return
 	}
 	c.JSON(http.StatusCreated, gin.H{"created": len(qs)})
+}
+
+func hasCompleteMCQChoices(raw interface{}, correctAnswer string) bool {
+	answer := strings.ToUpper(strings.TrimSpace(correctAnswer))
+	if answer < "A" || answer > "D" {
+		return false
+	}
+
+	found := map[string]bool{}
+	if choices, ok := raw.([]interface{}); ok {
+		for i, item := range choices {
+			choice, ok := item.(map[string]interface{})
+			if !ok {
+				continue
+			}
+			key := fmt.Sprintf("%c", 'A'+i)
+			if value, ok := choice["key"].(string); ok {
+				key = strings.ToUpper(strings.TrimSpace(value))
+			}
+			text := strings.TrimSpace(fmt.Sprintf("%v", choice["text"]))
+			if key >= "A" && key <= "D" && text != "" && text != "<nil>" {
+				found[key] = true
+			}
+		}
+	}
+
+	return len(found) == 4 && found[answer]
 }
 
 // PATCH /api/questions/:id/approve

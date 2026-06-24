@@ -20,6 +20,13 @@ type Difficulty = 'easy' | 'medium' | 'hard';
 type Tab = 'generate' | 'saved' | 'exams';
 
 interface QuestionConfig { type: QType; difficulty: Difficulty; count: number; }
+interface GenerationSummary {
+  type: QType;
+  difficulty: Difficulty;
+  requested: number;
+  generated: number;
+  missing: number;
+}
 interface MCQChoice { key: string; text: string; }
 interface MatchPair  { left: string; right: string; }
 
@@ -54,6 +61,23 @@ interface ExamFormData {
   title: string; instructions: string;
   time_limit_minutes: number | ''; passing_score: number | '';
   randomize_questions: boolean;
+}
+
+function isCompleteMCQ(q: Pick<Question, 'question_type' | 'choices' | 'correct_answer'>): boolean {
+  if (q.question_type !== 'multiple_choice') return true;
+  if (!Array.isArray(q.choices) || q.choices.length !== 4 || !/^[A-D]$/i.test(q.correct_answer)) {
+    return false;
+  }
+
+  const keys = new Set<string>();
+  for (let i = 0; i < q.choices.length; i++) {
+    const choice = q.choices[i] as any;
+    const key = String(choice?.key ?? String.fromCharCode(65 + i)).toUpperCase().trim();
+    const text = String(choice?.text ?? choice?.value ?? '').trim();
+    if (!/^[A-D]$/.test(key) || !text) return false;
+    keys.add(key);
+  }
+  return keys.size === 4 && keys.has(q.correct_answer.toUpperCase());
 }
 
 // ── Constants ─────────────────────────────────────────────────────────────────
@@ -114,12 +138,7 @@ function ChoicesView({ q }: { q: Question }) {
     }
     // Filter out items with empty text
     items = items.filter(c => c.text.length > 0);
-    if (!items.length) return (
-      <p className="text-xs text-amber-600 mt-1.5 flex items-center gap-1">
-        <span className="inline-block w-1.5 h-1.5 rounded-full bg-amber-400 flex-shrink-0" />
-        Choices missing — click <strong>Edit</strong> to fix manually
-      </p>
-    );
+    if (items.length !== 4) return null;
     return (
       <div className="mt-2 space-y-1">
         {items.map(c => (
@@ -401,6 +420,7 @@ export default function QuestionsPage() {
   ]);
   const [generated, setGenerated] = useState<any[]>([]);
   const [genError, setGenError] = useState('');
+  const [generationSummary, setGenerationSummary] = useState<GenerationSummary[]>([]);
 
   // ── Review state ──
   const [editingId, setEditingId] = useState<string | null>(null);
@@ -460,10 +480,11 @@ export default function QuestionsPage() {
   };
 
   // ── Queries ──
-  const { data: savedQuestions = [], isLoading } = useQuery<Question[]>({
+  const { data: allSavedQuestions = [], isLoading } = useQuery<Question[]>({
     queryKey: ['questions', subjectId],
     queryFn: () => api.get(`/questions?subject_id=${subjectId}`).then(r => r.data),
   });
+  const savedQuestions = allSavedQuestions.filter(isCompleteMCQ);
 
   const { data: exams = [], isLoading: examsLoading } = useQuery<Exam[]>({
     queryKey: ['exams', subjectId],
@@ -495,17 +516,35 @@ export default function QuestionsPage() {
   // ── Question mutations ──
   const generateMutation = useMutation({
     mutationFn: () => api.post('/rag/generate', { subject_id: subjectId, topic_hint: topicHint, configs }, { timeout: 0 }),
-    onSuccess: (res) => { setGenerated(res.data.questions); setGenError(''); },
-    onError: (err: any) => setGenError(err.response?.data?.error ?? 'Generation failed'),
+    onMutate: () => {
+      setGenError('');
+      setGenerationSummary([]);
+    },
+    onSuccess: (res) => {
+      const complete = (res.data.questions as Question[]).filter(isCompleteMCQ);
+      setGenerated(complete);
+      const summary = (res.data.generation_summary ?? []) as GenerationSummary[];
+      setGenerationSummary(summary);
+      setGenError(summary.length || complete.length
+        ? ''
+        : (res.data.message ?? 'The uploaded documents could not support the requested questions.'));
+    },
+    onError: (err: any) => {
+      setGenerated([]);
+      setGenerationSummary([]);
+      setGenError(err.response?.data?.error ?? 'Generation failed');
+    },
   });
 
   const saveMutation = useMutation({
     mutationFn: async () => {
       // Step 1: persist questions to the bank
       setAutoFillStatus(null);
+      const completeQuestions = generated.filter(isCompleteMCQ);
+      if (!completeQuestions.length) throw new Error('No complete questions to save');
       await api.post('/questions/bulk', {
         subject_id: subjectId,
-        questions: generated.map((q: any) => ({
+        questions: completeQuestions.map((q: any) => ({
           document_id: q.document_id, chunk_id: q.source_chunk_uuid,
           question_text: q.question_text, question_type: q.question_type,
           difficulty: q.difficulty, topic_tag: q.topic_tag,
@@ -517,6 +556,7 @@ export default function QuestionsPage() {
     onSuccess: () => {
       qc.invalidateQueries({ queryKey: ['questions', subjectId] });
       setGenerated([]);
+      setGenerationSummary([]);
       setAutoFillStatus(null);
       switchTab('saved');
     },
@@ -685,6 +725,7 @@ export default function QuestionsPage() {
   const updateConfig = (i: number, key: keyof QuestionConfig, value: any) =>
     setConfigs(c => c.map((cfg, idx) => idx === i ? { ...cfg, [key]: value } : cfg));
   const totalCount = configs.reduce((sum, c) => sum + c.count, 0);
+  const generationShortfalls = generationSummary.filter(item => item.missing > 0);
 
   // Opens edit mode immediately, then fills MCQ choices in the background
   const startEdit = (q: Question) => {
@@ -891,6 +932,30 @@ export default function QuestionsPage() {
                   <AlertCircle className="w-4 h-4 flex-shrink-0 mt-0.5" /> {genError}
                 </div>
               )}
+              {generationShortfalls.length > 0 && (
+                <div className="bg-amber-50 border border-amber-200 rounded-xl px-3 py-3 text-amber-800">
+                  <div className="flex items-start gap-2">
+                    <AlertTriangle className="w-4 h-4 flex-shrink-0 mt-0.5" />
+                    <div>
+                      <p className="text-sm font-semibold">Insufficient uploaded material</p>
+                      <p className="text-xs mt-0.5 text-amber-700">
+                        The documents could not support every question requested with the teacher's settings.
+                      </p>
+                      <ul className="mt-2 space-y-1 text-xs">
+                        {generationShortfalls.map(item => (
+                          <li key={`${item.type}-${item.difficulty}`}>
+                            {typeLabel[item.type] ?? item.type} · <span className="capitalize">{item.difficulty}</span>:
+                            {' '}{item.generated} of {item.requested} generated ({item.missing} missing)
+                          </li>
+                        ))}
+                      </ul>
+                      <p className="text-xs mt-2 text-amber-700">
+                        Upload more relevant documents, reduce the requested count, or broaden the topic.
+                      </p>
+                    </div>
+                  </div>
+                </div>
+              )}
               <button onClick={() => generateMutation.mutate()} disabled={generateMutation.isPending} className="btn-primary w-full justify-center">
                 {generateMutation.isPending
                   ? <><Loader2 className="w-4 h-4 animate-spin" /> Generating…</>
@@ -917,7 +982,9 @@ export default function QuestionsPage() {
               <div className="space-y-3">
                 <div className="card flex items-center justify-between">
                   <div>
-                    <p className="font-semibold text-slate-800">{generated.length} Questions Generated</p>
+                    <p className="font-semibold text-slate-800">
+                      {generated.length} of {generationSummary.reduce((sum, item) => sum + item.requested, 0) || totalCount} Questions Generated
+                    </p>
                     <p className="text-xs text-slate-400 mt-0.5">Review below, then save to your question bank</p>
                   </div>
                   <div className="flex gap-2">
